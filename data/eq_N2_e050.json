@@ -1,0 +1,3 @@
+{
+  "d":2,"rho":0.05,"N":2,"L":6.32455532034,"e":0.5,"n_chains":8,"samples_per_chain":100000,"M_total":800000,"burn":5000,"thin":4,"seed":1602,"mcmc_acc_rate":0.9264653125,"Sk_eq_mean":0.463984534101,"Sk_eq_chain_se":0.000268992386319,"Rhat_Sk":0.999997456207,"U_per_N_eq_mean":-0.0462149247096,"U_per_N_eq_chain_se":0.00012849242545,"Rhat_U":1.00000049162,"p_free_eq":0.5509725,"Sk_ideal_1_over_N":0.5
+}

@@ -1391,6 +1391,110 @@ int cmd_verify_p4(double rho, double E, double b0) {
             && std::fabs(det4 - 1.0) < 1e-8 && dE < 1e-10) ? 0 : 1;
 }
 
+// Exact multi-chain microcanonical MCMC equilibrium estimator for S(k1)/N^2, U/N, p_free.
+int cmd_eq_micro(int d, double rho, int N, double e, int n_chains, int samples_per_chain,
+                 int burn, int thin, uint64_t seed, const std::string& out_json) {
+    const double L = std::pow(static_cast<double>(N) / rho, 1.0 / d);
+    const double E_tot = e * N;
+    const double alpha = 0.5 * d * (N - 1) - 1.0;
+    if (L <= 2.0 * kRc) {
+        std::cerr << "Error: L=" << L << " <= 2*rc\n";
+        return 2;
+    }
+    const int M_tot = n_chains * samples_per_chain;
+    std::vector<double> ch_mSk(n_chains, 0.0), ch_vSk(n_chains, 0.0);
+    std::vector<double> ch_mU(n_chains, 0.0), ch_vU(n_chains, 0.0);
+    double sum_Sk = 0.0, sum_U = 0.0, sum_acc = 0.0, sum_prop = 0.0;
+    int n_free = 0;
+
+    for (int c = 0; c < n_chains; ++c) {
+        std::mt19937_64 rng(seed + 1000033ULL * static_cast<uint64_t>(c + 1));
+        SystemState st;
+        st.resize(d, N, L);
+        init_lattice_config(st, E_tot, rng);
+        double U_cur = st.compute_U_only();
+        double step_loc = 0.40;
+        for (int b = 0; b < burn; ++b) {
+            int acc = mcmc_sweep(st, E_tot, alpha, step_loc, 0.25, rng, U_cur);
+            if (b < burn / 2 && (b + 1) % 50 == 0) {
+                double ar = static_cast<double>(acc) / N;
+                if (ar > 0.55) step_loc = std::min(0.45 * L, step_loc * 1.15);
+                else if (ar < 0.25) step_loc = std::max(0.02, step_loc * 0.85);
+            }
+        }
+        double s1 = 0.0, s2 = 0.0, u1 = 0.0, u2 = 0.0;
+        for (int s = 0; s < samples_per_chain; ++s) {
+            for (int t = 0; t < thin; ++t) {
+                sum_acc += mcmc_sweep(st, E_tot, alpha, step_loc, 0.25, rng, U_cur);
+                sum_prop += N;
+            }
+            double re = 0.0, im = 0.0;
+            for (int i = 0; i < N; ++i) {
+                double ang = 2.0 * kPi * st.q[i * d] / L;
+                re += std::cos(ang);
+                im += std::sin(ang);
+            }
+            const double sk = (re * re + im * im) / (static_cast<double>(N) * N);
+            const double un = st.compute_U_only() / N;
+            int n_int = 0, n_bnd = 0;
+            st.count_pairs(n_int, n_bnd);
+            if (n_int == 0) ++n_free;
+            s1 += sk; s2 += sk * sk;
+            u1 += un; u2 += un * un;
+        }
+        double ms = s1 / samples_per_chain;
+        double mu = u1 / samples_per_chain;
+        double vs = (s2 / samples_per_chain - ms * ms) * samples_per_chain / std::max(1, samples_per_chain - 1);
+        double vu = (u2 / samples_per_chain - mu * mu) * samples_per_chain / std::max(1, samples_per_chain - 1);
+        ch_mSk[c] = ms; ch_vSk[c] = std::max(0.0, vs);
+        ch_mU[c] = mu; ch_vU[c] = std::max(0.0, vu);
+        sum_Sk += s1; sum_U += u1;
+    }
+
+    auto calc_rhat = [&](const std::vector<double>& cm, const std::vector<double>& cv) -> double {
+        double W = 0.0, gm = 0.0;
+        for (int c = 0; c < n_chains; ++c) { W += cv[c]; gm += cm[c]; }
+        W /= n_chains; gm /= n_chains;
+        double B = 0.0;
+        for (int c = 0; c < n_chains; ++c) B += (cm[c] - gm) * (cm[c] - gm);
+        B *= static_cast<double>(samples_per_chain) / std::max(1, n_chains - 1);
+        if (W <= 1e-18) return 1.0;
+        double var_hat = ((samples_per_chain - 1.0) / samples_per_chain) * W + B / samples_per_chain;
+        return std::sqrt(var_hat / W);
+    };
+    auto chain_se = [&](const std::vector<double>& cm) -> double {
+        double gm = 0.0;
+        for (double x : cm) gm += x;
+        gm /= n_chains;
+        double v = 0.0;
+        for (double x : cm) v += (x - gm) * (x - gm);
+        return std::sqrt(v / std::max(1, n_chains * (n_chains - 1)));
+    };
+
+    std::ofstream ofs(out_json);
+    ofs << std::setprecision(12);
+    ofs << "{\n  \"d\":" << d << ",\"rho\":" << rho << ",\"N\":" << N << ",\"L\":" << L
+        << ",\"e\":" << e << ",\"n_chains\":" << n_chains
+        << ",\"samples_per_chain\":" << samples_per_chain
+        << ",\"M_total\":" << M_tot << ",\"burn\":" << burn << ",\"thin\":" << thin
+        << ",\"seed\":" << seed
+        << ",\"mcmc_acc_rate\":" << (sum_prop > 0 ? sum_acc / sum_prop : 0.0)
+        << ",\"Sk_eq_mean\":" << sum_Sk / M_tot
+        << ",\"Sk_eq_chain_se\":" << chain_se(ch_mSk)
+        << ",\"Rhat_Sk\":" << calc_rhat(ch_mSk, ch_vSk)
+        << ",\"U_per_N_eq_mean\":" << sum_U / M_tot
+        << ",\"U_per_N_eq_chain_se\":" << chain_se(ch_mU)
+        << ",\"Rhat_U\":" << calc_rhat(ch_mU, ch_vU)
+        << ",\"p_free_eq\":" << static_cast<double>(n_free) / M_tot
+        << ",\"Sk_ideal_1_over_N\":" << 1.0 / N
+        << "\n}\n";
+    std::cout << "EQ d=" << d << " rho=" << rho << " N=" << N << " e=" << e
+              << " Sk_eq=" << sum_Sk / M_tot << "+/-" << chain_se(ch_mSk)
+              << " Rhat_Sk=" << calc_rhat(ch_mSk, ch_vSk)
+              << " U/N=" << sum_U / M_tot << " p_free=" << static_cast<double>(n_free) / M_tot << "\n";
+    return 0;
+}
+
 std::string get_arg(int argc, char** argv, const std::string& key, const std::string& def = "") {
     for (int i = 2; i < argc - 1; ++i) {
         if (key == argv[i]) return argv[i + 1];
@@ -1457,6 +1561,19 @@ int main(int argc, char** argv) {
         uint64_t seed = std::stoull(get_arg(argc, argv, "--seed", "629"));
         std::string out_json = get_arg(argc, argv, "--out", "relax.json");
         return cmd_relax_bulk(rho, N, e, M, T, dt, dts, seed, out_json);
+    }
+    if (cmd == "eq_micro") {
+        int d = std::stoi(get_arg(argc, argv, "--dim", "2"));
+        double rho = std::stod(get_arg(argc, argv, "--rho", "0.05"));
+        int N = std::stoi(get_arg(argc, argv, "--N", "2"));
+        double e = std::stod(get_arg(argc, argv, "--e", "0.5"));
+        int chains = std::stoi(get_arg(argc, argv, "--chains", "8"));
+        int spc = std::stoi(get_arg(argc, argv, "--samples", "50000"));
+        int burn = std::stoi(get_arg(argc, argv, "--burn", "4000"));
+        int thin = std::stoi(get_arg(argc, argv, "--thin", "4"));
+        uint64_t seed = std::stoull(get_arg(argc, argv, "--seed", "1629"));
+        std::string out_json = get_arg(argc, argv, "--out", "eq.json");
+        return cmd_eq_micro(d, rho, N, e, chains, spc, burn, thin, seed, out_json);
     }
     std::cerr << "Unknown command: " << cmd << "\n";
     return 2;

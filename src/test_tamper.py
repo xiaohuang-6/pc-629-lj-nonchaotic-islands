@@ -86,7 +86,7 @@ def main() -> int:
     record("22_tamper_nonresonant_M1_M4", bool(t2["nonresonant_M1_k1234"] and t2["nonresonant_M4_k1234"]), "avoids k=1..4 resonances")
     record("23_tamper_det_M1_equals_1", bool(abs(t2["det_M1"]["mid"] - 1.0) < 1e-10), "symplectic det=1")
     record("24_tamper_clearance_exceeds_rc", bool(t2["clearance_L_minus_b0"]["lo"] > 2.5 and t2["r_turn_min"]["lo"] > 1.0), "no overlap & avoids r=0")
-    record("25_tamper_birkhoff_twist_nonzero_and_area", bool(abs(t2["birkhoff_tau1"]) > 1e5 and t2["birkhoff_re_area_check"] < 1e-8), "twist != 0, Re~0")
+    record("25_tamper_birkhoff_twist_nonzero_and_area", bool(isinstance(t2["birkhoff_tau1"], dict) and t2["birkhoff_tau1"]["hi"] < -1e5 and t2["birkhoff_re_area_contains_0"] and t2["c01_contains_0"]), "rigorous interval twist != 0, Re contains 0")
     record("26_tamper_birkhoff_iter_crosscheck", bool(t2["birkhoff_tau1_rel_err"] < 0.05), "direct iteration matches")
     record("27_tamper_repulsive_core_hyperbolic", bool(t2["negative_control_repulsive"]["strictly_hyperbolic"] and t2["negative_control_repulsive"]["Tr_M2_rep"]["lo"] > 2.0), "repulsive control >2")
 
@@ -162,12 +162,16 @@ def main() -> int:
     no_hardcoded = bool(m and ": True" not in block and ": False" not in block)
     record("40_no_hardcoded_checked_booleans", no_hardcoded, "dynamic audit block")
 
-    # --- 41-42: Theorem 2(c) positive-energy centrifugal trap ---
+    # --- 41-45: Theorem 2(c) centrifugal trap, AD intervals, and exact N=2 interacting S(k1)/N^2 ---
     fc05 = pv.f_cent_exact(0.05, 0.05)["f_cent"]
     fc20 = pv.f_cent_exact(0.20, 0.05)["f_cent"]
     fc40 = pv.f_cent_exact(0.40, 0.05)["f_cent"]
     record("41_tamper_fcent_monotone_positive", bool(fc05 > fc20 > 0.01 and fc05 < 0.2), f"fc05={fc05:.4f},fc20={fc20:.4f}")
     record("42_tamper_fcent_zero_above_Eorb", bool(fc40 == 0.0 and pv.f_cent_exact(0.50, 0.05)["f_cent"] == 0.0), f"fc40={fc40}")
+    record("43_tamper_ad_jet3_method_and_tight_radii", bool(t2["method"] == "rigorous_80dps_arb_Jet3_AD_and_Biv3_birkhoff" and t2["theta_p"]["rad"] < 1e-10 and t2["theta_pp"]["rad"] < 1e-7 and t2["theta_ppp"]["rad"] < 1e-4 and t2["birkhoff_tau1"]["rad"] < 1.0), f"tau1_rad={t2['birkhoff_tau1']['rad']:.2e}")
+    record("44_tamper_theta_zero_contains_0", bool(t2["theta_zero_contains_0"]), "Theta(E,b0)+pi/2 contains 0")
+    sk2_eq = res["theorem_4"]["exact_Sk_eq_N2_d2_r005_e050"]["Sk_over_N2_eq"]
+    record("45_tamper_exact_Sk_eq_N2_differs_from_ideal", bool(0.464 < sk2_eq["lo"] and sk2_eq["hi"] < 0.466 and sk2_eq["hi"] < 0.5 and res["theorem_4"]["eq_n2_matches_exact_bessel"]), f"Sk_eq_N2={sk2_eq['mid']:.6f}")
 
     # Summary
     n_pass = sum(1 for _, ok, _ in tests if ok)

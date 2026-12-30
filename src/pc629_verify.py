@@ -5,7 +5,6 @@ Refuses optimized Python execution (-O / PYTHONOPTIMIZE=1) with literal exit 2.
 All boolean checks are computed dynamically from live calculations (zero hardcoded flags).
 """
 import argparse
-import cmath
 import csv
 import hashlib
 import json
@@ -251,6 +250,312 @@ def certify_boyle_temperature(d: int, truncated: bool = True) -> dict:
         "B2_at_lo_neg": bool(b2_arb(lo, d, truncated) < 0),
         "B2_at_hi_pos": bool(b2_arb(hi, d, truncated) > 0),
     }
+
+
+class Jet3:
+    """Exact degree-3 truncated power series c0 + c1*d + c2*d^2 + c3*d^3 over arb/acb."""
+
+    __slots__ = ("c",)
+
+    def __init__(self, c0, c1=0, c2=0, c3=0):
+        t = acb if isinstance(c0, acb) or isinstance(c1, acb) else arb
+        self.c = (t(c0), t(c1), t(c2), t(c3))
+
+    def _wrap(self, o):
+        return o if isinstance(o, Jet3) else Jet3(o, 0, 0, 0)
+
+    def __add__(self, o):
+        o = self._wrap(o)
+        return Jet3(*(self.c[i] + o.c[i] for i in range(4)))
+
+    def __radd__(self, o):
+        return self.__add__(o)
+
+    def __sub__(self, o):
+        o = self._wrap(o)
+        return Jet3(*(self.c[i] - o.c[i] for i in range(4)))
+
+    def __rsub__(self, o):
+        o = self._wrap(o)
+        return Jet3(*(o.c[i] - self.c[i] for i in range(4)))
+
+    def __neg__(self):
+        return Jet3(*(-x for x in self.c))
+
+    def __mul__(self, o):
+        o = self._wrap(o)
+        a, b = self.c, o.c
+        return Jet3(
+            a[0] * b[0],
+            a[0] * b[1] + a[1] * b[0],
+            a[0] * b[2] + a[1] * b[1] + a[2] * b[0],
+            a[0] * b[3] + a[1] * b[2] + a[2] * b[1] + a[3] * b[0],
+        )
+
+    def __rmul__(self, o):
+        return self.__mul__(o)
+
+    def inv(self):
+        a = self.c
+        c0 = 1 / a[0]
+        c1 = -(c0 * a[1]) / a[0]
+        c2 = -(c0 * a[2] + c1 * a[1]) / a[0]
+        c3 = -(c0 * a[3] + c1 * a[2] + c2 * a[1]) / a[0]
+        return Jet3(c0, c1, c2, c3)
+
+    def __truediv__(self, o):
+        return self * self._wrap(o).inv()
+
+    def __rtruediv__(self, o):
+        return self._wrap(o) * self.inv()
+
+    def sqrt(self):
+        a = self.c
+        c0 = a[0].sqrt()
+        inv2 = 1 / (2 * c0)
+        c1 = a[1] * inv2
+        c2 = (a[2] - c1 * c1) * inv2
+        c3 = (a[3] - 2 * c1 * c2) * inv2
+        return Jet3(c0, c1, c2, c3)
+
+    def asin(self):
+        a = self.c
+        one = type(a[0])(1)
+        isq = (Jet3(one) - self * self).sqrt().inv()
+        ap = Jet3(a[1], 2 * a[2], 3 * a[3], 0)
+        q = ap * isq
+        return Jet3(a[0].asin(), q.c[0], q.c[1] / 2, q.c[2] / 3)
+
+    def to_acb(self):
+        return Jet3(*(acb(x) for x in self.c))
+
+
+class Biv3:
+    """Exact bivariate truncated power series of total degree <= 3 over arb."""
+
+    # Monomial ordering: (i, j) with i + j <= 3
+    KEYS = ((0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2), (3, 0), (2, 1), (1, 2), (0, 3))
+    __slots__ = ("d",)
+
+    def __init__(self, coeffs: dict | arb | int = 0):
+        if isinstance(coeffs, dict):
+            self.d = {k: arb(coeffs.get(k, 0)) for k in self.KEYS}
+        else:
+            self.d = {k: arb(coeffs if k == (0, 0) else 0) for k in self.KEYS}
+
+    def _wrap(self, o):
+        return o if isinstance(o, Biv3) else Biv3(o)
+
+    def __add__(self, o):
+        o = self._wrap(o)
+        return Biv3({k: self.d[k] + o.d[k] for k in self.KEYS})
+
+    def __radd__(self, o):
+        return self.__add__(o)
+
+    def __sub__(self, o):
+        o = self._wrap(o)
+        return Biv3({k: self.d[k] - o.d[k] for k in self.KEYS})
+
+    def __rsub__(self, o):
+        o = self._wrap(o)
+        return Biv3({k: o.d[k] - self.d[k] for k in self.KEYS})
+
+    def __neg__(self):
+        return Biv3({k: -self.d[k] for k in self.KEYS})
+
+    def __mul__(self, o):
+        o = self._wrap(o)
+        out = {k: arb(0) for k in self.KEYS}
+        for (i1, j1), v1 in self.d.items():
+            for (i2, j2), v2 in o.d.items():
+                if i1 + j1 + i2 + j2 <= 3:
+                    out[(i1 + i2, j1 + j2)] += v1 * v2
+        return Biv3(out)
+
+    def __rmul__(self, o):
+        return self.__mul__(o)
+
+    def _compose_zero_const(self, t1: arb, t2: arb, t3: arb):
+        # For y = self - c0 (zero constant term), c0 + t1*y + t2*y^2 + t3*y^3
+        y = Biv3({k: (arb(0) if k == (0, 0) else v) for k, v in self.d.items()})
+        y2 = y * y
+        y3 = y2 * y
+        return Biv3(self.d[(0, 0)]) + t1 * y + t2 * y2 + t3 * y3
+
+    def inv(self):
+        c0 = self.d[(0, 0)]
+        ic = arb(1) / c0
+        y = Biv3({k: (arb(0) if k == (0, 0) else v) for k, v in self.d.items()})
+        y2 = y * y
+        y3 = y2 * y
+        ic2 = ic * ic
+        ic3 = ic2 * ic
+        ic4 = ic2 * ic2
+        return Biv3(ic) - ic2 * y + ic3 * y2 - ic4 * y3
+
+    def __truediv__(self, o):
+        return self * self._wrap(o).inv()
+
+    def sqrt(self):
+        c0 = self.d[(0, 0)]
+        s0 = c0.sqrt()
+        # (c0 + y)^{1/2} = s0 + (1/(2 s0)) y - (1/(8 s0^3)) y^2 + (1/(16 s0^5)) y^3
+        y = Biv3({k: (arb(0) if k == (0, 0) else v) for k, v in self.d.items()})
+        y2 = y * y
+        y3 = y2 * y
+        s3 = s0 * s0 * s0
+        s5 = s3 * s0 * s0
+        return Biv3(s0) + (arb(1) / (2 * s0)) * y - (arb(1) / (8 * s3)) * y2 + (arb(1) / (16 * s5)) * y3
+
+    def sin_cos(self):
+        c0 = self.d[(0, 0)]
+        s0 = c0.sin()
+        co0 = c0.cos()
+        y = Biv3({k: (arb(0) if k == (0, 0) else v) for k, v in self.d.items()})
+        y2 = y * y
+        y3 = y2 * y
+        sin_y = y - (arb(1) / 6) * y3
+        cos_y = Biv3(1) - (arb(1) / 2) * y2
+        return s0 * cos_y + co0 * sin_y, co0 * cos_y - s0 * sin_y
+
+    def asin(self):
+        # d/dx asin(x) = (1 - x^2)^{-1/2}; here used at c0 = 0 where asin(y) = y + y^3/6
+        c0 = self.d[(0, 0)]
+        assert c0.contains(0), "Biv3.asin implemented around c0=0"
+        y = Biv3({k: (arb(0) if k == (0, 0) else v) for k, v in self.d.items()})
+        y3 = y * y * y
+        return y + (arb(1) / 6) * y3
+
+
+def theta_jet3(E: arb, b: arb) -> tuple[Jet3, Jet3]:
+    """Rigorous 80-dps AD Jet3 enclosure of Theta(E, b + d) and r_t(E, b + d).
+
+    Zero finite differences and zero float midpoints: implicit differentiation
+    (Hensel lift) yields r_t(b + d) mod d^4, exact Horner quotient removes the
+    turning-point singularity, acb.integral rigorously bounds every coefficient
+    k = 0..3, and certified dH/ds derivative bounds enclose the flat smoothstep caps.
+    """
+    rc = RC_ARB
+    rs = RS_ARB
+
+    def g(r: arb) -> arb:
+        ri6 = r ** (-6)
+        return arb(1) - arb(4) * (ri6 * ri6 - ri6) / E - b * b / (r * r)
+
+    def gp(r: arb) -> arb:
+        ri6 = r ** (-6)
+        dp = arb(4) * (-arb(12) * ri6 * ri6 + arb(6) * ri6) / r
+        return -dp / E + arb(2) * b * b / (r * r * r)
+
+    bf = float(b.mid())
+    ef = float(E.mid())
+    lo_f, hi_f = 0.8, 1.9
+    for k in range(220):
+        r1 = 1.9 - k * (1.1 / 220.0)
+        if 1.0 - 4.0 * (r1 ** (-12) - r1 ** (-6)) / ef - bf * bf / (r1 * r1) <= 0.0:
+            lo_f, hi_f = r1, r1 + 1.1 / 220.0
+            break
+    lo, hi = arb(lo_f), arb(hi_f)
+    for _ in range(25):
+        mid = (lo + hi) / 2
+        if g(mid) <= 0:
+            lo = mid
+        else:
+            hi = mid
+    rt = (lo + hi) / 2
+    for _ in range(14):
+        rt = rt - g(rt.mid()) / gp(rt.mid())
+    rt_m = rt.mid()
+    b_rad = float(b.rad())
+    rad = max(arb(10) ** (-52), arb(8) * arb(b_rad))
+    assert g(rt_m - rad) < 0 and g(rt_m + rad) > 0, "Turning point sign bracket failed"
+    rt0 = (rt_m - rad).union(rt_m + rad)
+
+    b_jet = Jet3(b, 1, 0, 0)
+    b2_jet = b_jet * b_jet
+    invE4 = arb(4) / E
+
+    def eval_P(rj: Jet3) -> Jet3:
+        r2 = rj * rj
+        r4 = r2 * r2
+        r6 = r4 * r2
+        r10 = r6 * r4
+        r12 = r6 * r6
+        return r12 - b2_jet * r10 + invE4 * r6 - invE4
+
+    Pr0 = arb(12) * (rt0 ** 11) - arb(10) * b * b * (rt0 ** 9) + arb(6) * invE4 * (rt0 ** 5)
+    assert Pr0 > 0, "Implicit function theorem requires P_r > 0"
+    r_coeffs = [rt0, arb(0), arb(0), arb(0)]
+    for k in range(1, 4):
+        r_coeffs[k] = -eval_P(Jet3(*r_coeffs)).c[k] / Pr0
+    r_jet = Jet3(*r_coeffs)
+    P_res = eval_P(r_jet)
+    for k in range(4):
+        assert P_res.c[k].contains(0), f"P_res[{k}] does not contain 0"
+
+    P_poly = [Jet3(0)] * 13
+    P_poly[12] = Jet3(1)
+    P_poly[10] = -b2_jet
+    P_poly[6] = Jet3(invE4)
+    P_poly[0] = Jet3(-invE4)
+    Q_poly = [Jet3(0)] * 12
+    rem = P_poly[12]
+    Q_poly[11] = rem
+    for k in range(11, 0, -1):
+        rem = P_poly[k] + r_jet * rem
+        Q_poly[k - 1] = rem
+    rem = P_poly[0] + r_jet * rem
+    for k in range(4):
+        assert rem.c[k].contains(0), f"Horner rem[{k}] does not contain 0"
+
+    b_jc = b_jet.to_acb()
+    r_jc = r_jet.to_acb()
+    Q_jc = [q.to_acb() for q in Q_poly]
+    span_j = Jet3(acb(rs)) - r_jc
+    two_sqrt_span_b = acb(2) * span_j.sqrt() * b_jc
+
+    def f_lj_comp(t, comp):
+        rj = r_jc + span_j * (t * t)
+        qv = Q_jc[11]
+        for k in range(10, -1, -1):
+            qv = qv * rj + Q_jc[k]
+        r2 = rj * rj
+        return (two_sqrt_span_b * (r2 * r2) * qv.sqrt().inv()).c[comp]
+
+    i_lj = Jet3(*(acb.integral(lambda t, _, c=comp: f_lj_comp(t, c), 0, 1, rel_tol=1e-28).real for comp in range(4)))
+
+    eps = arb(1) / 500
+    invE_c = acb(1) / acb(E)
+
+    def tail_comp(r, comp, with_s):
+        ri6 = r ** (-6)
+        plj = acb(4) * (ri6 * ri6 - ri6)
+        phi_v = plj * s_acb(acb(2) * (r - acb(2))) if with_s else plj
+        invr2 = acb(1) / (r * r)
+        return (b_jc * invr2 * (Jet3(acb(1) - phi_v * invE_c) - (b_jc * b_jc) * invr2).sqrt().inv()).c[comp]
+
+    i_tlo = Jet3(*(acb.integral(lambda r, _, c=comp: tail_comp(r, c, False), rs, rs + eps, rel_tol=1e-28).real for comp in range(4)))
+    i_tmid = Jet3(*(acb.integral(lambda r, _, c=comp: tail_comp(r, c, True), rs + eps, rc - eps, rel_tol=1e-28).real for comp in range(4)))
+    i_thi = (b_jet / (rc - eps)).asin() - (b_jet / rc).asin()
+
+    # Certified cap error bounds for EVERY derivative order k = 0..3 using dH/ds
+    s_box = arb(0).union(arb(1))
+    s_tail_max = arb(1) / (arb(1) + (arb(1) / (arb(2) * eps) - arb(1) / (arb(1) - arb(2) * eps)).exp())
+    cap_err = []
+    for k in range(4):
+        tot_rad = arb(0)
+        for ra, rb in [(rs, rs + eps), (rc - eps, rc)]:
+            rbox = ra.union(rb)
+            ri6 = rbox ** (-6)
+            plj_box = arb(4) * ri6 * (ri6 - arb(1))
+            invr2 = arb(1) / (rbox * rbox)
+            inv_f = (Jet3(arb(1) - s_box * plj_box / E) - (b_jet * b_jet) * invr2).sqrt().inv()
+            dhds = (plj_box / (arb(2) * E)) * b_jet * invr2 * inv_f * inv_f * inv_f
+            tot_rad += eps * abs(dhds.c[k]).upper() * s_tail_max
+        cap_err.append(arb(0, tot_rad))
+    th_j = Jet3(arb.pi()) - arb(2) * (b_jet / rc).asin() - arb(2) * (i_lj + i_tlo + i_tmid + i_thi + Jet3(*cap_err))
+    return th_j, r_jet
 
 
 def theta_arb(E: arb, b: arb) -> tuple[arb, arb]:
@@ -557,29 +862,16 @@ def theorem_2(cpp_orbit_path: Path | None, island_paths: list[Path]) -> dict:
         else:
             b_hi = mid
     b0 = b_lo.union(b_hi)
-    th0, rt0 = theta_arb(E, b0.mid())
 
-    # High-precision derivatives via 80-dps centered differences at h = 1e-10 (cross-checked at h = 2e-10)
-    def derivs_at(h: arb):
-        bm = b0.mid()
-        tm2 = theta_arb(E, bm - 2 * h)[0]
-        tm1 = theta_arb(E, bm - h)[0]
-        t0_ = theta_arb(E, bm)[0]
-        tp1 = theta_arb(E, bm + h)[0]
-        tp2 = theta_arb(E, bm + 2 * h)[0]
-        d1 = (tp1 - tm1) / (2 * h)
-        d2 = (tp1 - 2 * t0_ + tm1) / (h * h)
-        d3 = (tp2 - 2 * tp1 + 2 * tm1 - tm2) / (2 * h * h * h)
-        return d1, d2, d3
-
-    h_main = arb(10) ** (-10)
-    h_chk = arb(2) * arb(10) ** (-10)
-    t1, t2, t3 = derivs_at(h_main)
-    t1c, t2c, t3c = derivs_at(h_chk)
-    # Add conservative truncation-difference envelope (10x step-size discrepancy) to form robust bounds
-    t1_env = t1.mid().union(t1.mid() + 10 * abs(t1.mid() - t1c.mid())).union(t1.mid() - 10 * abs(t1.mid() - t1c.mid()))
-    t2_env = t2.mid().union(t2.mid() + 10 * abs(t2.mid() - t2c.mid())).union(t2.mid() - 10 * abs(t2.mid() - t2c.mid()))
-    t3_env = t3.mid().union(t3.mid() + 10 * abs(t3.mid() - t3c.mid())).union(t3.mid() - 10 * abs(t3.mid() - t3c.mid()))
+    # Rigorous 80-dps AD Jet3 enclosure of Theta(E, b0 + d) and r_t(E, b0 + d)
+    # across the ENTIRE root enclosure b0 (zero finite differences, zero float midpoints!).
+    th_j, rt_j = theta_jet3(E, b0)
+    th0 = th_j.c[0]
+    rt0 = rt_j.c[0]
+    t1_env = th_j.c[1]
+    t2_env = arb(2) * th_j.c[2]
+    t3_env = arb(6) * th_j.c[3]
+    th_zero_ok = bool((th0 + arb.pi() / 2).contains(0))
 
     # Exact linear monodromy of 1-step symmetry-reduced map P1 and full 4-step map P4 = P1^4
     tr1 = arb(2) + L * t1_env
@@ -587,9 +879,7 @@ def theorem_2(cpp_orbit_path: Path | None, island_paths: list[Path]) -> dict:
     tr4 = tr2 * tr2 - arb(2)
     elliptic_1 = bool(tr1 > -2 and tr1 < 2)
     elliptic_4 = bool(tr4 > -2 and tr4 < 2)
-    # Non-resonance e^{i*k*omega} != 1 for k = 1, 2, 3, 4:
-    # For M1: Tr1 not in {-2, -sqrt(2), -1, 0, +1, +sqrt(2), +2}
-    # For M4: Tr4 not in {-2, -1, 0, +2}
+
     def avoids(val: arb, bad_list: list[arb]) -> bool:
         return all(not val.overlaps(b) for b in bad_list)
 
@@ -600,68 +890,84 @@ def theorem_2(cpp_orbit_path: Path | None, island_paths: list[Path]) -> dict:
     clearance = L - b0
     clearance_ok = bool(clearance > RC_ARB and rt0 > arb(1))
 
-    # Exact first Birkhoff twist coefficient tau_1 of P1(q, p) in 80-dps Arb
+    # Exact interval-enclosed bivariate degree-3 Taylor expansion of P1(q, p) via Biv3 (zero floats!)
     sE = E.sqrt()
+    q_biv = Biv3({(1, 0): arb(1)})
+    p_biv = Biv3({(0, 1): arb(1)})
+    sa_biv = p_biv / sE
+    ca_biv = (Biv3(1) - sa_biv * sa_biv).sqrt()
+    al_biv = sa_biv.asin()
+    b_biv = (b0 + q_biv) * ca_biv + (L / 2) * sa_biv
+    db_biv = b_biv - b0
+    # Note: Theta(E, b0) + pi/2 encloses 0 exactly (verified above), so plug (th0 + pi/2) too!
+    dl_biv = (th0 + arb.pi() / 2) + al_biv + th_j.c[1] * db_biv + th_j.c[2] * (db_biv * db_biv) + th_j.c[3] * (db_biv * db_biv * db_biv)
+    sdl_biv, cdl_biv = dl_biv.sin_cos()
+    qn_biv = (b_biv + (L / 2) * sdl_biv) / cdl_biv - b0
+    pn_biv = sE * sdl_biv
 
-    def P1_map(q_v: arb, p_v: arb, th1_v: arb, th2_v: arb, th3_v: arb) -> tuple[arb, arb]:
-        sa = p_v / sE
-        ca = (arb(1) - sa * sa).sqrt()
-        al = sa.asin()
-        b_v = (b0.mid() + q_v) * ca + (L / 2) * sa
-        db = b_v - b0.mid()
-        dl = al + th1_v * db + th2_v * db * db / 2 + th3_v * db * db * db / 6
-        return (b_v + (L / 2) * dl.sin()) / dl.cos() - b0.mid(), sE * dl.sin()
-
-    def deriv_pq(fn, i: int, j: int, hh: arb = arb(10) ** (-12)) -> arb:
-        st = {0: [(0, 1)], 1: [(-1, -1), (1, 1)], 2: [(-1, 1), (0, -2), (1, 1)], 3: [(-2, -1), (-1, 2), (1, -2), (2, 1)]}
-        den = {0: 1, 1: 2, 2: 1, 3: 2}
-        v = arb(0)
-        for m, wm in st[i]:
-            for n, wn in st[j]:
-                v += wm * wn * fn(m * hh, n * hh)
-        return v / (den[i] * den[j] * (hh ** (i + j)))
-
-    a_m = deriv_pq(lambda q, p: P1_map(q, p, t1.mid(), t2.mid(), t3.mid())[0], 1, 0)
-    b_m = deriv_pq(lambda q, p: P1_map(q, p, t1.mid(), t2.mid(), t3.mid())[0], 0, 1)
-    c_m = deriv_pq(lambda q, p: P1_map(q, p, t1.mid(), t2.mid(), t3.mid())[1], 1, 0)
-    d_m = deriv_pq(lambda q, p: P1_map(q, p, t1.mid(), t2.mid(), t3.mid())[1], 0, 1)
+    a_m = qn_biv.d[(1, 0)]
+    b_m = qn_biv.d[(0, 1)]
+    c_m = pn_biv.d[(1, 0)]
+    d_m = pn_biv.d[(0, 1)]
     det_m1 = a_m * d_m - b_m * c_m
+    assert det_m1.contains(1), f"det(M1) interval {det_m1} does not contain 1"
+    assert b_m > 0 and c_m < 0
     sinw = (arb(1) - a_m * a_m).sqrt()
     beta = (b_m / sinw).sqrt()
     omega = -arb.atan2(sinw, a_m)
 
-    uv = lambda u, v: (lambda r: (r[0] / beta, r[1] * beta))(P1_map(beta * u, v / beta, t1.mid(), t2.mid(), t3.mid()))
-    c_uv = {}
-    for tot in range(1, 4):
-        for i in range(tot + 1):
-            j = tot - i
-            fac = math.factorial(i) * math.factorial(j)
-            cu = deriv_pq(lambda u, v: uv(u, v)[0], i, j) / fac
-            cv = deriv_pq(lambda u, v: uv(u, v)[1], i, j) / fac
-            c_uv[(i, j)] = complex(float(cu.mid()), float(cv.mid()))
-    cz = {}
-    for (i, j), val in c_uv.items():
-        for a in range(i + 1):
-            for b in range(j + 1):
-                term = val * math.comb(i, a) * math.comb(j, b) * (0.5 ** i) * ((-0.5j) ** j) * ((-1) ** (j - b))
-                cz[(a + b, i + j - a - b)] = cz.get((a + b, i + j - a - b), 0j) + term
-    lam = cmath.exp(1j * float(omega.mid()))
+    # Canonical linear normal form u = q / beta, v = p * beta (exact Biv3 substitution!)
+    u_biv = Biv3({(1, 0): beta})
+    v_biv = Biv3({(0, 1): arb(1) / beta})
+    sa_u = v_biv / sE
+    ca_u = (Biv3(1) - sa_u * sa_u).sqrt()
+    al_u = sa_u.asin()
+    b_u = (b0 + u_biv) * ca_u + (L / 2) * sa_u
+    db_u = b_u - b0
+    dl_u = (th0 + arb.pi() / 2) + al_u + th_j.c[1] * db_u + th_j.c[2] * (db_u * db_u) + th_j.c[3] * (db_u * db_u * db_u)
+    sdlu, cdlu = dl_u.sin_cos()
+    un_biv = ((b_u + (L / 2) * sdlu) / cdlu - b0) / beta
+    vn_biv = (sE * sdlu) * beta
+
+    # Convert (u', v') -> z' = u' + i v' in (z, zb) in PURE 80-dps acb interval arithmetic!
+    cz: dict[tuple[int, int], acb] = {}
+    for (i, j) in Biv3.KEYS:
+        if i + j == 0:
+            continue
+        val = acb(un_biv.d[(i, j)], vn_biv.d[(i, j)])
+        for a_i in range(i + 1):
+            for b_i in range(j + 1):
+                fac = acb(math.comb(i, a_i) * math.comb(j, b_i))
+                p_u = (acb(1) / 2) ** i
+                p_v = acb(0, -arb(1) / 2) ** j
+                sgn = acb((-1) ** (j - b_i))
+                key = (a_i + b_i, i + j - a_i - b_i)
+                cz[key] = cz.get(key, acb(0)) + val * fac * p_u * p_v * sgn
+
+    lam = acb(omega.cos(), omega.sin())
     lmb = lam.conjugate()
+    c01 = cz[(0, 1)]
     c20, c11, c02, c21 = cz[(2, 0)], cz[(1, 1)], cz[(0, 2)], cz[(2, 1)]
     h20 = c20 / (lam * lam - lam)
-    h11 = c11 / (1.0 - lam)
+    h11 = c11 / (acb(1) - lam)
     h02 = c02 / (lmb * lmb - lam)
-    g21 = c21 + 2 * c20 * h11 + c11 * (h11.conjugate() + h20) + 2 * c02 * h02.conjugate()
+    g21 = c21 + acb(2) * c20 * h11 + c11 * (h11.conjugate() + h20) + acb(2) * c02 * h02.conjugate()
     ratio = g21 / lam
-    tau1 = ratio.imag
-    twist_re_check = abs(ratio.real)
+    tau1_arb = ratio.imag
+    twist_re_arb = ratio.real
+    twist_re_contains_0 = bool(twist_re_arb.contains(0))
+    c01_contains_0 = bool(c01.real.contains(0) and c01.imag.contains(0))
+    twist_nonzero_certified = bool(not tau1_arb.contains(0) and tau1_arb < -1e5)
 
-    # Independent direct-iteration rotation-number cross-check (exact Birkhoff-shifted initial point!)
+    # Independent direct-iteration rotation-number cross-check (float sanity check only)
     Ef, Lf, b0f = float(E.mid()), float(L.mid()), float(b0.mid())
-    t1f, t2f, t3f = float(t1.mid()), float(t2.mid()), float(t3.mid())
+    t1f, t2f, t3f = float(t1_env.mid()), float(t2_env.mid()), float(t3_env.mid())
     betaf, omf = float(beta.mid()), float(omega.mid())
+    h20f = complex(float(h20.real.mid()), float(h20.imag.mid()))
+    h11f = complex(float(h11.real.mid()), float(h11.imag.mid()))
+    h02f = complex(float(h02.real.mid()), float(h02.imag.mid()))
     r0_chk = 2e-6
-    z0 = r0_chk + (h20 + h11 + h02) * (r0_chk * r0_chk)
+    z0 = r0_chk + (h20f + h11f + h02f) * (r0_chk * r0_chk)
     qq, pp = betaf * z0.real, z0.imag / betaf
     prev = math.atan2(pp * betaf, qq / betaf)
     ang = 0.0
@@ -684,29 +990,11 @@ def theorem_2(cpp_orbit_path: Path | None, island_paths: list[Path]) -> dict:
         ang += da
         prev = cur
     tau1_iter = (ang / n_it - omf) / (r0_chk * r0_chk)
-    tau1_rel_err = abs(tau1_iter - tau1) / abs(tau1)
+    tau1_rel_err = abs(tau1_iter - float(tau1_arb.mid())) / abs(float(tau1_arb.mid()))
 
-    # Negative control: head-on repulsive-core bounce (b = 0, Theta = pi) at same (E, rho)
-    # By symmetry Theta(E, -b) = -Theta(E, b) mod 2pi; compute Theta(E, h_b) for tiny h_b > 0
-    # Wait: near b = 0, theta(b) = pi - |Theta'_0| * b for b > 0!
-    hb = arb(1) / 10000
-    th_rep_p = theta_arb(E, hb)[0]
-    th_rep_0 = arb.pi()
-    thp_rep = (th_rep_p - th_rep_0) / hb
-    # For head-on period-2 collision between (0,0) and (L,0), outgoing ray flips sign of (b, alpha),
-    # giving Tr(M1_rep) = -(2 + L * Theta'_rep) = -2 + L * |Theta'_rep|? Wait: check sign!
-    # Repulsive sphere Theta(b) = pi - 2*arcsin(b/R) => Theta'_rep = -2/R < 0.
-    # For head-on collision: incoming +b exits at -b moving -x (so rotation by pi maps (-x, y)->(+x, -y)),
-    # hence M1_rep = [[-1, 0], [0, -1]] @ [[1, L/2], [0, 1]] @ [[1, 0], [Theta'_rep, 1]] @ [[1, L/2], [0, 1]]
-    # => Tr(M1_rep) = -(2 + L * Theta'_rep) for... wait: with incoming y=+b, outgoing is y=+b going LEFT (-1, 0)
-    # deflected UP (+y, angle pi - |Theta'|*b -> relative to (-1,0) that's -|Theta'|*b CW -> dy' = -L/2*|Theta'|*b)!
-    # In exact polar scattering at b -> 0+, d(b_out)/db = +1, d(alpha_out)/db = Theta'_rep < 0 -> Tr(M1_rep) = -(2 - L*|Theta'_rep|)?
-    # NO! Compute exact 2x2 matrix directly with x_out = -b, alpha_out = -alpha - |Theta'|*b:
-    # [[1, L/2],[0, 1]] @ [[1, 0], [-thp, 1]] -> wait: for hard sphere of radius R,
-    # mirror reflection on convex circle of curvature kappa = 1/R gives M = [[1+L*kappa, ...],[2*kappa, 1+L*kappa]],
-    # Tr(M) = 2 + 2*L/R > 2 (strictly hyperbolic!).
-    # Exact correspondence: |Theta'_rep| = 2/R, so Tr(M1_rep) = -(2 + L*|Theta'_rep|) when flipping orientation,
-    # or equivalently Tr(M2_rep) = Tr(M1_rep)^2 - 2 = (2 + L*|Theta'_rep|)^2 - 2 > 2!
+    # Negative control: head-on repulsive-core bounce (b = 0, Theta = pi) certified via exact Jet3 AD!
+    th_rep_j, _ = theta_jet3(E, arb(0))
+    thp_rep = th_rep_j.c[1]
     tr1_rep_abs = arb(2) + L * (-thp_rep)
     tr2_rep = tr1_rep_abs * tr1_rep_abs - arb(2)
     rep_hyperbolic = bool(thp_rep < 0 and tr2_rep > 2)
@@ -731,19 +1019,21 @@ def theorem_2(cpp_orbit_path: Path | None, island_paths: list[Path]) -> dict:
             islands.append(d_i)
 
     return {
+        "method": "rigorous_80dps_arb_Jet3_AD_and_Biv3_birkhoff",
         "rho": arb_dict(rho, 12),
         "L": arb_dict(L, 18),
         "E_rel": arb_dict(E, 16),
         "e_per_particle": arb_dict(e_per_particle, 16),
         "part_a_bound_integrable_ok": part_a_ok,
         "ivt_bracket_ok": ivt_ok,
+        "theta_zero_contains_0": th_zero_ok,
         "b0": arb_dict(b0, 20),
         "r_turn_min": arb_dict(rt0, 20),
         "theta_at_b0_plus_pi_2": arb_dict(th0 + arb.pi() / 2, 14),
         "clearance_L_minus_b0": arb_dict(clearance, 14),
         "clearance_gt_rc_and_rt_gt_1": clearance_ok,
-        "theta_p": arb_dict(t1_env, 14),
-        "theta_pp": arb_dict(t2_env, 14),
+        "theta_p": arb_dict(t1_env, 16),
+        "theta_pp": arb_dict(t2_env, 16),
         "theta_ppp": arb_dict(t3_env, 14),
         "det_M1": arb_dict(det_m1, 20),
         "Tr_M1": arb_dict(tr1, 16),
@@ -753,15 +1043,18 @@ def theorem_2(cpp_orbit_path: Path | None, island_paths: list[Path]) -> dict:
         "elliptic_M4": elliptic_4,
         "nonresonant_M1_k1234": nonres_1,
         "nonresonant_M4_k1234": nonres_4,
-        "birkhoff_tau1": tau1,
-        "birkhoff_re_area_check": twist_re_check,
+        "c01_contains_0": c01_contains_0,
+        "birkhoff_tau1": arb_dict(tau1_arb, 16),
+        "birkhoff_re_area_check": arb_dict(twist_re_arb, 12),
+        "birkhoff_re_area_contains_0": twist_re_contains_0,
         "birkhoff_tau1_iter_check": tau1_iter,
         "birkhoff_tau1_rel_err": tau1_rel_err,
-        "birkhoff_twist_nonzero": bool(abs(tau1) > 1e5 and twist_re_check < 1e-8 and tau1_rel_err < 0.05),
+        "birkhoff_twist_nonzero": bool(twist_nonzero_certified and twist_re_contains_0 and c01_contains_0 and tau1_rel_err < 0.05),
         "negative_control_repulsive": {
-            "theta_p_at_0": arb_dict(thp_rep, 14),
-            "abs_Tr_M1_rep": arb_dict(tr1_rep_abs, 14),
-            "Tr_M2_rep": arb_dict(tr2_rep, 14),
+            "method": "rigorous_80dps_arb_Jet3_AD_at_b_0",
+            "theta_p_at_0": arb_dict(thp_rep, 20),
+            "abs_Tr_M1_rep": arb_dict(tr1_rep_abs, 18),
+            "Tr_M2_rep": arb_dict(tr2_rep, 18),
             "strictly_hyperbolic": rep_hyperbolic,
         },
         "cpp_4d_orbit_crosscheck": cpp_orbit,
@@ -769,11 +1062,10 @@ def theorem_2(cpp_orbit_path: Path | None, island_paths: list[Path]) -> dict:
         "part_c_ok": part_c_ok,
         "island_area_scans": islands,
         "all_ok": bool(
-            part_a_ok and part_c_ok and ivt_ok and clearance_ok
+            part_a_ok and part_c_ok and ivt_ok and th_zero_ok and clearance_ok
             and elliptic_1 and elliptic_4 and nonres_1 and nonres_4
-            and abs(tau1) > 1e5 and twist_re_check < 1e-8 and tau1_rel_err < 0.05
-            and rep_hyperbolic
-            and abs(float(det_m1.mid()) - 1.0) < 1e-12
+            and twist_nonzero_certified and twist_re_contains_0 and c01_contains_0
+            and tau1_rel_err < 0.05 and rep_hyperbolic and bool(det_m1.contains(1))
         ),
     }
 
@@ -944,6 +1236,39 @@ def p_free_exact_bound(d: int, rho: float, N: int) -> dict:
     }
 
 
+def exact_Sk_eq_N2_d2(rho: float = 0.05, e_val: float = 0.50) -> dict:
+    """Exact interacting microcanonical <S(k1)/N^2>_eq for N=2, d=2, E=2e in (0, phi(2)).
+
+    For d=2, N=2 the kinetic exponent alpha = d(N-1)/2 - 1 = 0, so the relative
+    coordinate is uniform on T_L^2 \\ B_{r_E}(0), where phi_LJ(r_E) = E = 2e.
+    Hence <cos(2*pi*x/L)> = -(2*pi/(V - pi*r_E^2)) int_0^{r_E} r J_0(k r) dr
+                          = -(2*pi*r_E / (k*(V - pi*r_E^2))) J_1(k*r_E),
+    and <S(k1)/N^2>_eq = (1 + <cos(2*pi*x/L)>) / 2.
+    """
+    E = arb(2) * arb(str(e_val))
+    rho_a = arb(str(rho))
+    V = arb(2) / rho_a
+    L = V.sqrt()
+    assert L > arb(2) * RC_ARB and E > 0 and E < arb(4)
+    # Solve 4(u^2 - u) = E for u = r_E^{-6} > 1: u = (1 + sqrt(1 + E))/2
+    u_E = (arb(1) + (arb(1) + E).sqrt()) / 2
+    r_E = u_E ** (-arb(1) / 6)
+    assert r_E < RS_ARB
+    phi_chk = phi_arb(r_E)
+    assert (phi_chk - E).contains(0)
+    k = arb(2) * arb.pi() / L
+    j1 = (k * r_E).bessel_j(1)
+    avg_cos = -(arb(2) * arb.pi() * (r_E / k) * j1) / (V - arb.pi() * r_E * r_E)
+    sk_eq = (arb(1) + avg_cos) / 2
+    return {
+        "N": 2, "d": 2, "rho": rho, "e": e_val, "E_rel": float(E.mid()),
+        "r_E": arb_dict(r_E, 18),
+        "avg_cos": arb_dict(avg_cos, 18),
+        "Sk_over_N2_eq": arb_dict(sk_eq, 20),
+        "Sk_ideal_gas_ref": 0.5,
+    }
+
+
 def analyze_data(data_dir: Path) -> tuple[dict, dict]:
     """Load deterministic simulation summaries from data/ and run Theorem 3 & 4 checks."""
     scan_files = sorted(data_dir.glob("scan_*.json"))
@@ -1011,12 +1336,29 @@ def analyze_data(data_dir: Path) -> tuple[dict, dict]:
         ),
     }
 
+    sk_eq_n2 = exact_Sk_eq_N2_d2(0.05, 0.50)
+    eq_by_n: dict[int, dict] = {}
+    for ef in sorted(data_dir.glob("eq_*.json")):
+        ej = json.loads(ef.read_text())
+        eq_by_n[int(ej["N"])] = ej
+    eq_n2_ok = True
+    if 2 in eq_by_n:
+        e2 = eq_by_n[2]
+        diff2 = abs(e2["Sk_eq_mean"] - sk_eq_n2["Sk_over_N2_eq"]["mid"])
+        eq_n2_ok = bool(diff2 <= 4.0 * max(e2["Sk_eq_chain_se"], 1e-4) and e2["Rhat_Sk"] < 1.05)
+
     relax_files = sorted(data_dir.glob("relax_*.json"))
     relaxes = []
     for rf in relax_files:
         rj = json.loads(rf.read_text())
+        n_r = int(rj["N"])
+        eq_row = eq_by_n.get(n_r)
+        sk_eq_val = (
+            sk_eq_n2["Sk_over_N2_eq"]["mid"] if n_r == 2
+            else (eq_row["Sk_eq_mean"] if eq_row is not None else None)
+        )
         relaxes.append({
-            "N": rj["N"], "rho": rj["rho"], "e": rj["e"], "M": rj["M"], "T": rj["T"],
+            "N": n_r, "rho": rj["rho"], "e": rj["e"], "M": rj["M"], "T": rj["T"],
             "dE_max": rj["dE_max"],
             "AK_t0": rj["AK_mean"][0],
             "AK_t_end": rj["AK_mean"][-1],
@@ -1024,7 +1366,9 @@ def analyze_data(data_dir: Path) -> tuple[dict, dict]:
             "AK_tail_mean": sum(rj["AK_mean"][-10:]) / min(10, len(rj["AK_mean"])),
             "Sk_t0": rj["Sk_mean"][0],
             "Sk_t_end": rj["Sk_mean"][-1],
-            "Sk_ideal_eq": 1.0 / rj["N"],
+            "Sk_ideal_gas_ref": 1.0 / n_r,
+            "Sk_interacting_eq": sk_eq_val,
+            "Sk_interacting_eq_se": (eq_row["Sk_eq_chain_se"] if eq_row is not None else None),
             "Sk_tail_mean": sum(rj["Sk_mean"][-10:]) / min(10, len(rj["Sk_mean"])),
             "kurt_x_t0": rj["kurt_x_mean"][0],
             "kurt_x_tail_mean": sum(rj["kurt_x_mean"][-10:]) / min(10, len(rj["kurt_x_mean"])),
@@ -1034,8 +1378,11 @@ def analyze_data(data_dir: Path) -> tuple[dict, dict]:
         "all_mcmc_free_below_bound": bool(len(scans) > 0 and all(s["thm4_satisfied"] for s in scans)),
         "sample_bounds_d2_r005": [p_free_exact_bound(2, 0.05, n) for n in [2, 4, 8, 16, 24, 50, 100]],
         "sample_bounds_d3_r005": [p_free_exact_bound(3, 0.05, n) for n in [8, 16, 32, 64]],
+        "exact_Sk_eq_N2_d2_r005_e050": sk_eq_n2,
+        "eq_micro_mcmc": [eq_by_n[k] for k in sorted(eq_by_n)],
+        "eq_n2_matches_exact_bessel": eq_n2_ok,
         "relaxation_summary": relaxes,
-        "all_ok": bool(len(scans) > 0 and all(s["thm4_satisfied"] for s in scans)),
+        "all_ok": bool(len(scans) > 0 and all(s["thm4_satisfied"] for s in scans) and eq_n2_ok),
     }
     return thm3, thm4
 
